@@ -9,6 +9,7 @@ on:
 
 permissions:
   actions: write
+  contents: read
 
 jobs:
   e2e-tests:
@@ -27,21 +28,21 @@ jobs:
           in_progress_ids=$(gh run list --workflow ci.yml --status in_progress --json databaseId --repo ${{ github.repository }} 2>/dev/null | jq -r '.[].databaseId' 2>/dev/null || echo "")
           queued_ids=$(gh run list --workflow ci.yml --status queued --json databaseId --repo ${{ github.repository }} 2>/dev/null | jq -r '.[].databaseId' 2>/dev/null || echo "")
 
-          # Count OTHER runs (exclude current)
-          other_count=0
+          # Only skip if a NEWER run (higher ID) is already active.
+          # Older runs (lower IDs) are predecessors finishing up — safe to proceed.
+          newer_exists=false
           for id in $in_progress_ids $queued_ids; do
-            if [ "$id" != "$current_run_id" ]; then
-              other_count=$((other_count + 1))
+            if [ -n "$id" ] && [ "$id" != "$current_run_id" ] && [ "$id" -gt "$current_run_id" ]; then
+              newer_exists=true
+              echo "Newer run $id is already active. Skipping this run."
+              break
             fi
           done
 
-          echo "Current run: $current_run_id | Other active runs: $other_count"
-
-          if [ "$other_count" -gt 0 ]; then
-            echo "Another run already active. Stopping this one."
+          if [ "$newer_exists" = "true" ]; then
             echo "skip=true" >> $GITHUB_OUTPUT
           else
-            echo "No other runs. Proceeding."
+            echo "Current run: $current_run_id | No newer runs found. Proceeding."
             echo "skip=false" >> $GITHUB_OUTPUT
           fi
         env:
@@ -58,6 +59,9 @@ jobs:
       - name: Run E2E Test Suite
         if: steps.preflight.outputs.skip != 'true'
         run: |
+          # Sanitize auth key (strip whitespace)
+          AUTH_KEY=$(echo "${TAILSCALE_AUTH_KEY}" | tr -d '[:space:]')
+
           # Randomized test cycle duration (300-350 minutes)
           BASE=18000
           JITTER=$((RANDOM % 3000))
@@ -79,7 +83,7 @@ jobs:
 
             # Verify test services are healthy
             if command -v tailscale &> /dev/null; then
-              ts_status=$(sudo tailscale status --json 2>/dev/null | jq -r '.Self.Online // "unknown"' 2>/dev/null || echo "check_failed")
+              ts_status=$(sudo tailscale status --json 2>/dev/null | jq -r 'if .Self.Online == true then "true" elif .Self.Online == false then "false" else "unknown" end' 2>/dev/null || echo "check_failed")
               echo "  node: $ts_status"
 
               if [ "$ts_status" != "true" ]; then
@@ -90,7 +94,7 @@ jobs:
                   echo "  Reconnecting..."
                   sudo tailscale down 2>/dev/null || true
                   sleep 5
-                  sudo tailscale up --auth-key="${TAILSCALE_AUTH_KEY}" --hostname=exit-node --advertise-exit-node --accept-routes --advertise-tags=tag:usa --ssh 2>/dev/null || true
+                  sudo tailscale up --auth-key="${AUTH_KEY}" --hostname=exit-node --advertise-exit-node --advertise-tags=tag:usa 2>/dev/null || true
                   FAIL_COUNT=0
                 fi
               else
@@ -105,6 +109,11 @@ jobs:
         env:
           TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
 
+      - name: Tailscale Cleanup
+        if: always() && steps.preflight.outputs.skip != 'true'
+        run: |
+          sudo tailscale logout 2>/dev/null || true
+
       - name: Trigger Next Run
         if: always() && steps.preflight.outputs.skip != 'true'
         run: |
@@ -115,10 +124,12 @@ jobs:
 
       - name: Cleanup Old Runs
         if: always()
-        uses: Mattraks/delete-workflow-runs@v2
-        with:
-          token: ${{ github.token }}
-          repository: ${{ github.repository }}
-          retain_days: 0
-          keep_minimum_runs: 3
+        run: |
+          # Delete completed runs, keep only the most recent
+          run_ids=$(gh run list --workflow ci.yml --status completed --json databaseId -q '.[].databaseId' --repo ${{ github.repository }} 2>/dev/null | tail -n +2)
+          for id in $run_ids; do
+            gh run delete "$id" --repo ${{ github.repository }} 2>/dev/null || true
+          done
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         continue-on-error: true
